@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
+    <title>Free Fire Style Camera Update</title>
+    <style>
+        body { margin: 0; padding: 0; overflow: hidden; background: #87CEEB; font-family: Arial, sans-serif; user-select: none; touch-action: none; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top:0; left:0; touch-action: none; }
+        
+        /* UI लेयर */
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+        .hud { position: absolute; top: 15px; left: 15px; color: #fff; font-size: 16px; font-weight: bold; background: rgba(0,0,0,0.6); padding: 8px 15px; border-radius: 5px; pointer-events: auto; }
+        
+        /* क्रॉसहेयर (Aim/निशाना) */
+        #crosshair { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 12px; height: 12px; border: 2px solid rgba(255,255,255,0.8); border-radius: 50%; box-shadow: 0 0 5px rgba(0,0,0,0.8); pointer-events: none; z-index: 11; }
+        #crosshair::after { content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 3px; height: 3px; background: red; border-radius: 50%; }
+
+        /* जीत या हार की स्क्रीन */
+        #game-screen { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #fff; font-size: 40px; font-weight: bold; text-align: center; background: rgba(0,0,0,0.8); padding: 20px 40px; border-radius: 10px; display: none; pointer-events: auto; }
+        #game-screen button { margin-top: 15px; padding: 10px 20px; font-size: 18px; font-weight: bold; cursor: pointer; border: none; border-radius: 5px; background: #2ecc71; color: white; }
+
+        /* कंट्रोल्स */
+        #joystick-zone { position: absolute; bottom: 40px; left: 40px; width: 100px; height: 100px; background: rgba(255,255,255,0.15); border: 2px solid rgba(255,255,255,0.4); border-radius: 50%; pointer-events: auto; display: flex; align-items: center; justify-content: center; }
+        #joystick-stick { width: 40px; height: 40px; background: rgba(255,255,255,0.7); border-radius: 50%; }
+        
+        #btn-fire { position: absolute; bottom: 45px; right: 45px; width: 75px; height: 75px; background: radial-gradient(circle, #ff4757, #c0392b); border: 3px solid rgba(255,255,255,0.8); border-radius: 50%; color: white; font-weight: bold; font-size: 14px; pointer-events: auto; outline: none; }
+        #btn-fire:active { transform: scale(0.9); }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+
+    <div id="canvas-container"></div>
+    <div id="ui-layer">
+        <div class="hud" id="stats">HP: 100 | SCORE: 0 / 100</div>
+        <div id="crosshair"></div>
+        <div id="game-screen"><div id="screen-text">BOOYAH!</div><button onclick="resetGame()">PLAY AGAIN</button></div>
+        <div id="joystick-zone"><div id="joystick-stick"></div></div>
+        <button id="btn-fire">FIRE</button>
+    </div>
+
+    <script>
+        // पेज को स्क्रॉल होने से रोकना
+        document.addEventListener('touchmove', function(e) { e.preventDefault(); }, { passive: false });
+
+        // --- साउंड सिस्टम ---
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        function playSound(type) {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            if (type === 'shoot') {
+                const bufferSize = audioCtx.sampleRate * 0.1;
+                const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+                const data = buffer.getChannelData(0);
+                for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+                const noise = audioCtx.createBufferSource(); noise.buffer = buffer;
+                const filter = audioCtx.createBiquadFilter(); filter.type = 'bandpass'; filter.frequency.value = 1000;
+                const gain = audioCtx.createGain(); gain.gain.setValueAtTime(0.3, audioCtx.currentTime); gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+                noise.connect(filter); filter.connect(gain); gain.connect(audioCtx.destination); noise.start();
+            } else if (type === 'hit') {
+                const osc = audioCtx.createOscillator(); const gain = audioCtx.createGain();
+                osc.type = 'sawtooth'; osc.frequency.setValueAtTime(100, audioCtx.currentTime); osc.frequency.exponentialRampToValueAtTime(10, audioCtx.currentTime + 0.2);
+                gain.gain.setValueAtTime(0.4, audioCtx.currentTime); gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.2);
+                osc.connect(gain); gain.connect(audioCtx.destination); osc.start(); osc.stop(audioCtx.currentTime + 0.2);
+            }
+        }
+
+        // --- सीन सेटअप ---
+        const scene = new THREE.Scene(); scene.background = new THREE.Color(0x87CEEB);
+        scene.fog = new THREE.Fog(0x87CEEB, 20, 80); // दूर की चीजें धुंधली (Horizon feel)
+
+        // कैमरा FOV 75 कर दिया है ताकि एक्शन गेम जैसा वाइड व्यू मिले
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({antialias: true});
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+        scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+        const light = new THREE.DirectionalLight(0xffffff, 0.6); light.position.set(20, 40, 20); scene.add(light);
+
+        // जमीन
+        const floor = new THREE.Mesh(new THREE.PlaneGeometry(300, 300), new THREE.MeshStandardMaterial({color: 0x55aa44, roughness: 0.9}));
+        floor.rotation.x = -Math.PI/2; scene.add(floor);
+
+        // --- घर (Buildings) ---
+        const houses = [];
+        function createRealHouse(x, z) {
+            const houseGroup = new THREE.Group();
+            const walls = new THREE.Mesh(new THREE.BoxGeometry(10, 8, 10), new THREE.MeshStandardMaterial({color: 0xd2b48c}));
+            walls.position.y = 4; houseGroup.add(walls);
+            const roof = new THREE.Mesh(new THREE.ConeGeometry(8, 5, 4), new THREE.MeshStandardMaterial({color: 0xff4757}));
+            roof.position.y = 10.5; roof.rotation.y = Math.PI/4; houseGroup.add(roof);
+            houseGroup.position.set(x, 0, z); scene.add(houseGroup);
+            houses.push({ x: x, z: z, radius: 6 });
+        }
+        createRealHouse(15, -20); createRealHouse(-20, -15); createRealHouse(25, 20); createRealHouse(-30, 30);
+
+        // --- कैरेक्टर मेकर ---
+        function createHumanoid(skinColor, shirtColor) {
+            const group = new THREE.Group();
+            const skinMat = new THREE.MeshStandardMaterial({color: skinColor});
+            const clothMat = new THREE.MeshStandardMaterial({color: shirtColor});
+            const head = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.4, 0.4), skinMat); head.position.y = 1.6; group.add(head);
+            const body = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.7, 0.4), clothMat); body.position.y = 1.0; group.add(body);
+            const leftArm = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.6, 0.2), skinMat); leftArm.position.set(-0.45, 1.0, 0); group.add(leftArm);
+            const rightArm = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.6, 0.2), skinMat); rightArm.position.set(0.45, 1.0, 0); group.add(rightArm);
+            const leftLeg = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.6, 0.22), clothMat); leftLeg.position.set(-0.18, 0.3, 0); group.add(leftLeg);
+            const rightLeg = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.6, 0.22), clothMat); rightLeg.position.set(0.18, 0.3, 0); group.add(rightLeg);
+            return { mesh: group, leftLeg, rightLeg, leftArm, rightArm };
+        }
+
+        const playerObj = createHumanoid(0xffdbac, 0x0000ff);
+        const player = playerObj.mesh; scene.add(player);
+
+        let hp = 100, score = 0, enemies = [];
+        let moveX = 0, moveZ = 0, clock = new THREE.Clock(), gameActive = true;
+        let playerYaw = 0; // कैमरा और प्लेयर का रोटेशन
+
+        // --- नया कंट्रोल सिस्टम: स्क्रीन टच से कैमरा घुमाना ---
+        let lookTouchId = null, lastTouchX = 0;
+
+        window.addEventListener('touchstart', (e) => {
+            for(let i=0; i<e.changedTouches.length; i++) {
+                let t = e.changedTouches[i];
+                // जॉयस्टिक और फायर बटन को छोड़कर बाकी स्क्रीन पर टच करने से कैमरा घूमेगा
+                if (t.target.id === 'btn-fire' || t.target.closest('#joystick-zone') || t.target.tagName === 'BUTTON') continue;
+                lookTouchId = t.identifier; lastTouchX = t.clientX; break;
+            }
+        }, {passive: false});
+
+        window.addEventListener('touchmove', (e) => {
+            for(let i=0; i<e.changedTouches.length; i++) {
+                let t = e.changedTouches[i];
+                if (t.identifier === lookTouchId) {
+                    let deltaX = t.clientX - lastTouchX;
+                    playerYaw -= deltaX * 0.008; // कैमरा घूमने की स्पीड
+                    lastTouchX = t.clientX;
+                }
+            }
+        }, {passive: false});
+
+        window.addEventListener('touchend', (e) => {
+            for(let i=0; i<e.changedTouches.length; i++) {
+                if (e.changedTouches[i].identifier === lookTouchId) lookTouchId = null;
+            }
+        });
+
+        // --- जॉयस्टिक (सिर्फ आगे-पीछे और दाएं-बाएं जाने के लिए) ---
+        const joy = document.getElementById('joystick-zone'), stick = document.getElementById('joystick-stick');
+        joy.addEventListener('touchmove', (e) => {
+            if(!gameActive) return;
+            let touch;
+            for(let i=0; i<e.touches.length; i++) { if(e.touches[i].target.closest('#joystick-zone')) { touch = e.touches[i]; break; } }
+            if(!touch) touch = e.touches[0];
+
+            const rect = joy.getBoundingClientRect();
+            let dx = touch.clientX - (rect.left + 50);
+            let dy = touch.clientY - (rect.top + 50);
+            let dist = Math.min(Math.sqrt(dx*dx + dy*dy), 35);
+            let angle = Math.atan2(dy, dx);
+            stick.style.transform = `translate(${Math.cos(angle)*dist}px, ${Math.sin(angle)*dist}px)`;
+            
+            // X और Z की मूवमेंट सेट करना
+            moveX = (dx / 35); 
+            moveZ = (dy / 35); 
+        });
+        window.addEventListener('touchend', (e) => { 
+            let onJoy = false;
+            for(let i=0; i<e.touches.length; i++) { if(e.touches[i].target.closest('#joystick-zone')) onJoy = true; }
+            if(!onJoy) { moveX=0; moveZ=0; stick.style.transform = `translate(0px, 0px)`; }
+        });
+
+        // फायर बटन
+        document.getElementById('btn-fire').addEventListener('click', () => {
+            if(!gameActive) return;
+            playSound('shoot');
+            let targetIndex = -1; let closestDist = 20;
+            enemies.forEach((e, i) => {
+                let d = player.position.distanceTo(e.mesh.position);
+                // क्रॉसहेयर के सामने वाले दुश्मन को हिट करना
+                if (d < closestDist) { closestDist = d; targetIndex = i; }
+            });
+            if (targetIndex !== -1) {
+                playSound('hit');
+                scene.remove(enemies[targetIndex].mesh); enemies.splice(targetIndex, 1);
+                score += 10; updateHUD();
+            }
+        });
+
+        function updateHUD() {
+            document.getElementById('stats').innerText = `HP: ${Math.round(hp)} | SCORE: ${score} / 100`;
+            if (score >= 100) { gameActive = false; document.getElementById('screen-text').innerText = "🏆 BOOYAH! 🏆"; document.getElementById('game-screen').style.display = "block"; } 
+            else if (hp <= 0) { gameActive = false; document.getElementById('screen-text').innerText = "💀 ELIMINATED! 💀"; document.getElementById('game-screen').style.display = "block"; }
+        }
+
+        function resetGame() {
+            hp = 100; score = 0; gameActive = true; playerYaw = 0;
+            enemies.forEach(e => scene.remove(e.mesh)); enemies = [];
+            player.position.set(0,0,0); document.getElementById('game-screen').style.display = "none"; updateHUD();
+        }
+
+        // --- गेम लूप ---
+        function animate() {
+            requestAnimationFrame(animate);
+            if(!gameActive) return;
+            const time = clock.getElapsedTime();
+
+            // प्लेयर को उसी दिशा में घुमाना जिधर कैमरा देख रहा है
+            player.rotation.y = playerYaw;
+
+            if (moveX !== 0 || moveZ !== 0) {
+                // प्लेयर जिधर देख रहा है, मूवमेंट उसी दिशा में होगी (Relative Movement)
+                let moveVec = new THREE.Vector3(moveX, 0, moveZ);
+                moveVec.applyAxisAngle(new THREE.Vector3(0, 1, 0), playerYaw);
+
+                let nextX = player.position.x + moveVec.x * 0.25;
+                let nextZ = player.position.z + moveVec.z * 0.25;
+                
+                let hit = false;
+                houses.forEach(h => { let dx = nextX - h.x; let dz = nextZ - h.z; if (Math.sqrt(dx*dx + dz*dz) < h.radius) hit = true; });
+                if (!hit) { player.position.x = nextX; player.position.z = nextZ; }
+
+                playerObj.leftLeg.rotation.x = Math.sin(time * 15) * 0.5; playerObj.rightLeg.rotation.x = -Math.sin(time * 15) * 0.5;
+            } else {
+                playerObj.leftLeg.rotation.x = 0; playerObj.rightLeg.rotation.x = 0;
+            }
+
+            enemies.forEach(e => {
+                let dx = player.position.x - e.mesh.position.x; let dz = player.position.z - e.mesh.position.z;
+                let d = Math.sqrt(dx*dx + dz*dz);
+                if (d > 0.8) {
+                    e.mesh.position.x += (dx / d) * 0.05; e.mesh.position.z += (dz / d) * 0.05;
+                    e.mesh.rotation.y = Math.atan2(dx, dz);
+                    e.leftLeg.rotation.x = Math.sin(time * 12) * 0.5; e.rightLeg.rotation.x = -Math.sin(time * 12) * 0.5;
+                }
+                if (d < 1.2) { hp -= 0.15; updateHUD(); }
+            });
+
+            // ============================================
+            // नया फ्री फायर स्टाइल (Over The Shoulder) कैमरा
+            // ============================================
+            
+            // कैमरा प्लेयर के थोड़ा दाएं कंधे के पीछे (Right Shoulder Offset)
+            let camOffset = new THREE.Vector3(0.8, 2.2, 3.5); 
+            camOffset.applyAxisAngle(new THREE.Vector3(0, 1, 0), playerYaw);
+            
+            camera.position.x = player.position.x + camOffset.x;
+            camera.position.y = player.position.y + camOffset.y;
+            camera.position.z = player.position.z + camOffset.z;
+
+            // कैमरा सामने दूर देख रहा है
+            let lookAtOffset = new THREE.Vector3(0, 1.4, -15);
+            lookAtOffset.applyAxisAngle(new THREE.Vector3(0, 1, 0), playerYaw);
+            camera.lookAt(player.position.x + lookAtOffset.x, player.position.y + lookAtOffset.y, player.position.z + lookAtOffset.z);
+
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        setInterval(() => {
+            if (enemies.length >= 4 || !gameActive) return;
+            const enemyObj = createHumanoid(0xffdbac, 0xff0000);
+            let angle = Math.random() * Math.PI * 2;
+            enemyObj.mesh.position.set(player.position.x + Math.cos(angle)*25, 0, player.position.z + Math.sin(angle)*25);
+            scene.add(enemyObj.mesh); enemies.push(enemyObj);
+        }, 3000);
+
+        window.addEventListener('resize', () => { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); });
+    </script>
+</body>
+</html>
